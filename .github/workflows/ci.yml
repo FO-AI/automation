@@ -54,8 +54,11 @@ jobs:
       build-containers-on-main: false
 
   # The reusable call does not expose its jobs' results, so read them from this run.
+  # A caller's publish job needs the call to report success when its build job is
+  # skipped; `minimal` skips its build on every event, so this checks that too.
   container-builds-ran-as-configured:
-    needs: [runtimes-and-containers, caches-and-main-skip]
+    if: ${{ always() }}
+    needs: [minimal, runtimes-and-containers, caches-and-main-skip]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -67,6 +70,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           JOBS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
           ON_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          CALL_RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           import json, os, sys, urllib.request
 
@@ -89,6 +93,8 @@ jobs:
           print(json.dumps({"always": always, "optional": optional}, indent=2))
 
           problems = []
+          if json.loads(os.environ["CALL_RESULTS"]) != ["success"] * 3:
+              problems.append(f"every call must report success, also with a skipped build: {os.environ['CALL_RESULTS']}")
           if list(always.values()) != ["success"]:
               problems.append("the default must build the container on every event")
           if os.environ["ON_MAIN"] == "true":
