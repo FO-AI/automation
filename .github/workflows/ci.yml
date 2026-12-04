@@ -52,13 +52,28 @@ jobs:
       containers: >-
         [{"name":"Smoke","context":".github/fixtures","file":".github/fixtures/Dockerfile"}]
       build-containers-on-main: false
+      container-cache: true
+
+  # Every image in one job, with the layer cache. The second image fails to build
+  # unless its build argument arrives with the `=` in its value intact.
+  grouped-containers:
+    uses: ./.github/workflows/reusable-ci.yml
+    with:
+      checks: >-
+        [{"name":"Shell only","directory":".","install":"true","run":"test -f README.md"}]
+      containers: >-
+        [{"name":"Smoke","context":".github/fixtures","file":".github/fixtures/Dockerfile"},
+         {"name":"With-args","context":".github/fixtures","file":".github/fixtures/grouped/Dockerfile",
+          "build-args":"GREETING=hello=world\nUNUSED=1"}]
+      container-mode: grouped
+      container-cache: true
 
   # The reusable call does not expose its jobs' results, so read them from this run.
   # A caller's publish job needs the call to report success when its build job is
   # skipped; `minimal` skips its build on every event, so this checks that too.
   container-builds-ran-as-configured:
     if: ${{ always() }}
-    needs: [minimal, runtimes-and-containers, caches-and-main-skip]
+    needs: [minimal, runtimes-and-containers, caches-and-main-skip, grouped-containers]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -88,19 +103,26 @@ jobs:
               return {job["name"]: job["conclusion"] for job in jobs
                       if job["name"].startswith(f"{caller} / Build")}
 
+          # Each call lists both build jobs; the one its container-mode does not use is skipped.
+          def ran(results):
+              return {name: result for name, result in results.items() if result != "skipped"}
+
           always = builds("runtimes-and-containers")
           optional = builds("caches-and-main-skip")
-          print(json.dumps({"always": always, "optional": optional}, indent=2))
+          grouped = builds("grouped-containers")
+          print(json.dumps({"always": always, "optional": optional, "grouped": grouped}, indent=2))
 
           problems = []
-          if json.loads(os.environ["CALL_RESULTS"]) != ["success"] * 3:
+          if json.loads(os.environ["CALL_RESULTS"]) != ["success"] * 4:
               problems.append(f"every call must report success, also with a skipped build: {os.environ['CALL_RESULTS']}")
-          if list(always.values()) != ["success"]:
-              problems.append("the default must build the container on every event")
+          if ran(always) != {"runtimes-and-containers / Build Smoke": "success"}:
+              problems.append("the default must build the container on every event, in its own job")
+          if ran(grouped) != {"grouped-containers / Build containers": "success"}:
+              problems.append("container-mode: grouped must build in one job named Build containers, and in no other")
           if os.environ["ON_MAIN"] == "true":
-              if not optional or any(result != "skipped" for result in optional.values()):
+              if not optional or ran(optional):
                   problems.append("build-containers-on-main: false must skip the build on a push to main")
-          elif list(optional.values()) != ["success"]:
+          elif ran(optional) != {"caches-and-main-skip / Build Smoke": "success"}:
               problems.append("build-containers-on-main: false must still build on other events")
 
           for problem in problems:

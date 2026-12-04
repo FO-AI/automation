@@ -128,11 +128,24 @@ when one fails. Optional Docker builds wait for **all** checks to pass.
 | `checks` (required) | Nonempty JSON array; each item needs `name`, `directory`, `install`, and `run`. |
 | `containers` (optional) | JSON array of `{name, context, file, build-args?}`. Builds only; never publishes. |
 | `build-containers-on-main` (optional, default `true`) | `false` skips the container builds on a push to `main` and keeps them on every other event. |
+| `container-mode` (optional, default `matrix`) | `grouped` builds every image in one job, `Build containers`, instead of one `Build <name>` job per image. |
+| `container-cache` (optional, default `false`) | `true` keeps a BuildKit layer cache for these builds in the calling repository's Actions cache. |
 
 Set `build-containers-on-main: false` only when `publish` lists `checks` in `needs` and
 `scripts/publish.sh` builds every listed image from the same Dockerfile and context. A
 broken build then still fails CI on `main`, in `publish`, and blocks CD. Leave the default
 when `publish` is disabled or builds differently.
+
+`container-mode: grouped` bills one job instead of one per image, which matters because a
+job is billed in whole minutes. In that job the first image that fails stops the others,
+so one run reports one broken build, not all of them. Names must be unique and use only
+letters, digits, `-` and `_`; each `build-args` line is `NAME=value`.
+
+`container-cache: true` gives each image its own cache scope (`ci-v1-<name>`). A run reads
+the cache of its own branch or pull request and of `main`, and writes only its own. With
+`build-containers-on-main: false` nothing writes a cache on `main`, so the cache helps
+from the second push to a pull request onwards. It holds every layer of the build: keep
+secrets out of the build context, as for any image. The cache never reaches `publish`.
 
 Optional check fields: `node-version`, `python-version`, `pnpm-version`, `uv-version`,
 and nonsecret `env` (prefer setting test-only values inside `ci.sh` so the check runs the
