@@ -28,6 +28,21 @@ on:
         required: false
         type: boolean
         default: true
+      container-mode:
+        description: >-
+          matrix (default) builds each image in its own job. grouped builds every
+          image in one job named "Build containers", which bills one job instead of
+          one per image; its first failing image stops the others.
+        required: false
+        type: string
+        default: matrix
+      container-cache:
+        description: >-
+          Whether the container builds read and write a BuildKit layer cache in the
+          calling repository's Actions cache, one scope per image name.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -167,8 +182,10 @@ jobs:
     name: Build ${{ matrix.name }}
     # On a push to main the caller's publish job may build the same images; see
     # the build-containers-on-main input.
+    # Any container-mode other than grouped builds here, so a misspelt mode still builds.
     if: >-
-      ${{ fromJSON(inputs.containers)[0] != null &&
+      ${{ inputs.container-mode != 'grouped' &&
+          fromJSON(inputs.containers)[0] != null &&
           (inputs.build-containers-on-main ||
            !(github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
     needs: checks
@@ -193,4 +210,120 @@ jobs:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           build-args: ${{ matrix['build-args'] }}
+          push: false
+          # The cache belongs to the calling repository and the ref of this run. A
+          # pull request reads its own cache and main's, and writes only its own.
+          # A failed or slow export does not fail the build.
+          cache-from: ${{ inputs.container-cache && format('type=gha,scope=ci-v1-{0}', matrix.name) || '' }}
+          cache-to: ${{ inputs.container-cache && format('type=gha,scope=ci-v1-{0},mode=max,ignore-error=true,timeout=2m', matrix.name) || '' }}
+
+  # The same builds as `containers`, in one job. A job is billed in whole minutes,
+  # so two short builds in one job cost less than two jobs.
+  containers-grouped:
+    name: Build containers
+    if: >-
+      ${{ inputs.container-mode == 'grouped' &&
+          fromJSON(inputs.containers)[0] != null &&
+          (inputs.build-containers-on-main ||
+           !(github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The build record is a workflow artifact nobody reads for a build-only check.
+      DOCKER_BUILD_RECORD_UPLOAD: 'false'
+    steps:
+      - name: Check out the calling repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      # One Bake target per image, written from the same `containers` input the
+      # matrix job reads. The file goes outside the checkout so it is in no build context.
+      - name: Write the build definition
+        id: definition
+        shell: python3 {0}
+        env:
+          CONTAINERS_JSON: ${{ inputs.containers }}
+          CONTAINER_CACHE: ${{ inputs.container-cache }}
+        run: |
+          import json, os, pathlib, re, sys
+
+          root = pathlib.Path.cwd().resolve()
+          rows = json.loads(os.environ["CONTAINERS_JSON"])
+          errors, targets = [], {}
+
+          def inside(value, kind):
+              if not isinstance(value, str) or not value or value.startswith("/"):
+                  return None
+              path = (root / value).resolve()
+              if not path.is_relative_to(root):
+                  return None
+              return path if (path.is_dir() if kind == "dir" else path.is_file()) else None
+
+          for row in rows if isinstance(rows, list) else []:
+              name = row.get("name") if isinstance(row, dict) else None
+              if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+                  errors.append(f"container name {name!r} must be letters, digits, - or _")
+                  continue
+              if name in targets:
+                  errors.append(f"container name {name!r} is listed twice")
+                  continue
+              context = inside(row.get("context"), "dir")
+              dockerfile = inside(row.get("file"), "file")
+              if context is None:
+                  errors.append(f"{name}: context {row.get('context')!r} is not a directory in the repository")
+              if dockerfile is None:
+                  errors.append(f"{name}: file {row.get('file')!r} is not a file in the repository")
+              args = {}
+              build_args = row.get("build-args") or ""
+              if not isinstance(build_args, str):
+                  errors.append(f"{name}: build-args must be a newline-separated string")
+                  build_args = ""
+              for line in build_args.splitlines():
+                  if not line.strip():
+                      continue
+                  key, separator, value = line.partition("=")
+                  if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key.strip()):
+                      errors.append(f"{name}: build-args line {line!r} must be NAME=value")
+                      continue
+                  args[key.strip()] = value
+              if context is None or dockerfile is None:
+                  continue
+              target = {
+                  "context": str(context),
+                  "dockerfile": str(dockerfile),
+                  "args": args,
+                  # Build only; nothing is loaded or pushed.
+                  "output": ["type=cacheonly"],
+              }
+              if os.environ["CONTAINER_CACHE"] == "true":
+                  scope = f"ci-v1-{name}"
+                  target["cache-from"] = [f"type=gha,scope={scope}"]
+                  target["cache-to"] = [f"type=gha,scope={scope},mode=max,ignore-error=true,timeout=2m"]
+              targets[name] = target
+
+          if not targets and not errors:
+              errors.append("containers must be a nonempty JSON array")
+          for error in errors:
+              print(f"::error::{error}")
+          if errors:
+              sys.exit(1)
+
+          definition = {"group": {"default": {"targets": list(targets)}}, "target": targets}
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ci-bake.json"
+          path.write_text(json.dumps(definition, indent=2))
+          print(path.read_text())
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"file={path}\n")
+
+      - name: Build every container
+        uses: docker/bake-action@5be5f02ff8819ecd3092ea6b2e6261c31774f2b4 # v6.10.0
+        with:
+          source: .
+          files: ${{ steps.definition.outputs.file }}
+          targets: default
           push: false
