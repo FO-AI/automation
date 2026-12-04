@@ -141,7 +141,7 @@ do not pass application secrets or credentials in checks or build arguments.
 
 Dependency caches are opt-in per check. Each one needs its runtime field and an explicit
 lockfile path, relative to the repository root, one per line. `*` and `**` are the only
-wildcards:
+wildcards, and each line must match a file itself, not only a directory:
 
 | Field | Value | Also set |
 | --- | --- | --- |

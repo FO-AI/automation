@@ -95,8 +95,10 @@ jobs:
                   continue
               for pattern in patterns:
                   # Contract: a path relative to the repository root, with * and ** as
-                  # the only wildcards. Python and the setup actions agree on these;
-                  # they differ on character classes, braces and "." segments.
+                  # the only wildcards, and each line must itself match a regular file.
+                  # This is narrower than the setup actions' glob on purpose: they also
+                  # hash the files under a matched directory, and read character
+                  # classes, braces and "." segments differently from Python.
                   segments = pattern.split("/")
                   if (pattern != pattern.strip() or pattern.startswith("/")
                           or any(segment in ("", ".", "..") for segment in segments)
