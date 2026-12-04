@@ -52,7 +52,7 @@ Reference implementations: `FO-AI/benny` (buildx + registry cache in `publish.sh
 Create `.github/workflows/ci.yml` in the app. Replace `RELEASE_SHA` with the tested
 v2 release commit, and supply your paths and installs. Job names surface as
 `checks / backend`, `checks / frontend`, `checks / Build api`, and so on; `verify` is
-the single status check to require.
+the single status check to require on pull requests.
 
 ```yaml
 name: CI                          # cd.yml triggers on this name
@@ -77,20 +77,29 @@ jobs:
       containers: >-              # PR-time "does it still build" check; never pushes
         [{"name":"api","context":".","file":"api/Dockerfile"},
          {"name":"web","context":"web","file":"web/Dockerfile"}]
+      # Only when publish.sh builds every image above from the same Dockerfile:
+      # build-containers-on-main: false
 
   # Optional, documented exception: a repo-specific local job that needs runner
   # machinery the reusable call cannot provide (e.g. uploading failure artifacts).
 
-  verify:                         # the single required status check
-    if: always()
+  verify:                         # the single required status check, pull requests only
+    # Keep always(): without it a failed check skips this job, and a skipped
+    # required check counts as passing.
+    if: ${{ always() && github.event_name == 'pull_request' }}
     needs: [checks]               # plus any local exception jobs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim          # a few seconds of shell, billed at a third of the rate
+    timeout-minutes: 5
+    permissions: {}
     steps:
-      - run: test "${{ needs.checks.result }}" = success
+      - env:
+          CHECKS_RESULT: ${{ needs.checks.result }}
+        run: test "$CHECKS_RESULT" = success
 
   publish:                        # push to main only; the only job with cloud access
+    # No always() or !cancelled() here: a failed or skipped job in `needs` must skip publish.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: verify
+    needs: [checks]               # the same jobs verify lists
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -117,11 +126,31 @@ when one fails. Optional Docker builds wait for **all** checks to pass.
 | --- | --- |
 | `checks` (required) | Nonempty JSON array; each item needs `name`, `directory`, `install`, and `run`. |
 | `containers` (optional) | JSON array of `{name, context, file, build-args?}`. Builds only; never publishes. |
+| `build-containers-on-main` (optional, default `true`) | `false` skips the container builds on a push to `main` and keeps them on every other event. |
+
+Set `build-containers-on-main: false` only when `publish` lists `checks` in `needs` and
+`scripts/publish.sh` builds every listed image from the same Dockerfile and context. A
+broken build then still fails CI on `main`, in `publish`, and blocks CD. Leave the default
+when `publish` is disabled or builds differently.
 
 Optional check fields: `node-version`, `python-version`, `pnpm-version`, `uv-version`,
 and nonsecret `env` (prefer setting test-only values inside `ci.sh` so the check runs the
 same way on a laptop). Use locked dependency installs. CI reads the calling app's source;
 do not pass application secrets or credentials in checks or build arguments.
+
+Dependency caches are opt-in per check. Each one needs its runtime field and an explicit
+lockfile path, relative to the repository root, one per line:
+
+| Field | Value | Also set |
+| --- | --- | --- |
+| `node-cache` | `npm` or `pnpm` | `node-cache-dependency-path`, `node-version` (and `pnpm-version` for pnpm) |
+| `python-cache` | `pip` | `python-cache-dependency-path`, `python-version` |
+| `uv-cache` | `true` | `uv-cache-dependency-glob`, `uv-version` |
+
+A path that matches no file fails the check before setup. A cache stores downloaded
+packages only: `install` always runs, so keep it a locked install. Caches belong to the
+calling repository; a pull request can read the caches of `main` but cannot write them.
+Do not add a cache to `publish` or any other job that holds `id-token: write`.
 
 ## CD caller
 
