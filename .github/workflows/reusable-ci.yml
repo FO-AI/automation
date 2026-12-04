@@ -7,6 +7,10 @@ on:
         description: >-
           Nonempty JSON array of checks: name, directory, install, run,
           and optional node-version, python-version, pnpm-version, uv-version, env.
+          Optional dependency caches, each with a required lockfile path:
+          node-cache (npm or pnpm) with node-cache-dependency-path,
+          python-cache (pip) with python-cache-dependency-path,
+          uv-cache (true) with uv-cache-dependency-glob.
         required: true
         type: string
       containers:
@@ -16,6 +20,14 @@ on:
         required: false
         type: string
         default: '[]'
+      build-containers-on-main:
+        description: >-
+          Whether a push to main runs the container builds. Set false only when the
+          caller's publish job builds every listed image from the same Dockerfile on
+          that push and depends on this call; the builds then run on every other event.
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -40,6 +52,71 @@ jobs:
         with:
           persist-credentials: false
 
+      # A cache is opt-in per check and needs an explicit lockfile path. The setup
+      # actions do not reject a wrong path the same way (setup-python can fall back
+      # to another file, setup-uv to a key that never changes), so reject it here.
+      - name: Validate cache options
+        shell: python3 {0}
+        working-directory: ${{ github.workspace }}
+        env:
+          CHECK_JSON: ${{ toJSON(matrix) }}
+        run: |
+          import glob, json, os, pathlib, sys
+
+          row = json.loads(os.environ["CHECK_JSON"])
+          root = pathlib.Path.cwd().resolve()
+          errors = []
+
+          if row.get("node-cache", "") not in ("", "npm", "pnpm"):
+              errors.append("node-cache must be npm or pnpm")
+          if row.get("python-cache", "") not in ("", "pip"):
+              errors.append("python-cache must be pip")
+          if not isinstance(row.get("uv-cache", False), bool):
+              errors.append("uv-cache must be true or false")
+          if row.get("node-cache") == "pnpm" and not row.get("pnpm-version"):
+              errors.append("node-cache pnpm requires pnpm-version")
+
+          caches = (
+              ("node-cache", "node-cache-dependency-path", "node-version"),
+              ("python-cache", "python-cache-dependency-path", "python-version"),
+              ("uv-cache", "uv-cache-dependency-glob", "uv-version"),
+          )
+          for flag, path_key, runtime in caches:
+              if not row.get(flag):
+                  if row.get(path_key):
+                      errors.append(f"{path_key} is set but {flag} is not")
+                  continue
+              if not row.get(runtime):
+                  errors.append(f"{flag} requires {runtime}")
+              value = row.get(path_key, "")
+              patterns = value.splitlines() if isinstance(value, str) else []
+              if not patterns or not all(pattern.strip() for pattern in patterns):
+                  errors.append(f"{flag} requires {path_key}: one path per line, no blank lines")
+                  continue
+              for pattern in patterns:
+                  # Contract: a path relative to the repository root, with * and ** as
+                  # the only wildcards, and each line must itself match a regular file.
+                  # This is narrower than the setup actions' glob on purpose: they also
+                  # hash the files under a matched directory, and read character
+                  # classes, braces and "." segments differently from Python.
+                  segments = pattern.split("/")
+                  if (pattern != pattern.strip() or pattern.startswith("/")
+                          or any(segment in ("", ".", "..") for segment in segments)
+                          or any(char in pattern for char in "[]{}?!~\\")):
+                      errors.append(f"{path_key}: {pattern!r} must be a path relative to the repository root; only * and ** wildcards are allowed")
+                      continue
+                  files = [pathlib.Path(match).resolve()
+                           for match in glob.glob(pattern, recursive=True, include_hidden=True)
+                           if pathlib.Path(match).is_file()]
+                  if not files:
+                      errors.append(f"{path_key}: {pattern!r} matches no file")
+                  elif not all(file.is_relative_to(root) for file in files):
+                      errors.append(f"{path_key}: {pattern!r} resolves outside the repository")
+
+          for error in errors:
+              print(f"::error::{error}")
+          sys.exit(1 if errors else 0)
+
       # Install only the runtimes and package managers requested by this check.
       - name: Set up pnpm
         if: ${{ matrix['pnpm-version'] }}
@@ -53,20 +130,29 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix['node-version'] }}
+          cache: ${{ matrix['node-cache'] || '' }}
+          cache-dependency-path: ${{ matrix['node-cache-dependency-path'] || '' }}
 
       - name: Set up Python
         if: ${{ matrix['python-version'] }}
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix['python-version'] }}
+          cache: ${{ matrix['python-cache'] || '' }}
+          cache-dependency-path: ${{ matrix['python-cache-dependency-path'] || '' }}
 
       - name: Set up uv
         if: ${{ matrix['uv-version'] }}
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: ${{ matrix['uv-version'] }}
-          enable-cache: false
+          enable-cache: ${{ matrix['uv-cache'] == true }}
+          cache-dependency-glob: ${{ matrix['uv-cache-dependency-glob'] || '' }}
+          # Checks in one repository share lockfiles; the suffix keeps their caches apart.
+          cache-suffix: ${{ matrix.name }}
+          ignore-nothing-to-cache: true
 
+      # A cache only saves downloads. The install always runs.
       - name: Install dependencies
         env:
           INSTALL_COMMAND: ${{ matrix.install }}
@@ -79,7 +165,12 @@ jobs:
 
   containers:
     name: Build ${{ matrix.name }}
-    if: ${{ fromJSON(inputs.containers)[0] != null }}
+    # On a push to main the caller's publish job may build the same images; see
+    # the build-containers-on-main input.
+    if: >-
+      ${{ fromJSON(inputs.containers)[0] != null &&
+          (inputs.build-containers-on-main ||
+           !(github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
     needs: checks
     runs-on: ubuntu-latest
     timeout-minutes: 30

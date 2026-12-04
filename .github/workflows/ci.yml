@@ -30,3 +30,79 @@ jobs:
         ]
       containers: >-
         [{"name":"Smoke","context":".github/fixtures","file":".github/fixtures/Dockerfile"}]
+
+  # Opt-in dependency caches, and container builds that a push to main skips.
+  caches-and-main-skip:
+    uses: ./.github/workflows/reusable-ci.yml
+    with:
+      checks: >-
+        [
+          {"name":"pip and npm caches","directory":".","python-version":"3.12","node-version":"22",
+           "python-cache":"pip","python-cache-dependency-path":".github/fixtures/cache/requirements.txt",
+           "node-cache":"npm","node-cache-dependency-path":".github/fixtures/cache/npm/package-lock.json",
+           "install":"python -m pip install -r .github/fixtures/cache/requirements.txt && npm --prefix .github/fixtures/cache/npm ci",
+           "run":"python -c 'import six' && node -e 'require(\"./.github/fixtures/cache/npm/node_modules/is-number\")'"},
+          {"name":"uv and pnpm caches","directory":".","python-version":"3.12","uv-version":"0.12.15",
+           "node-version":"22","pnpm-version":"10.5.0",
+           "uv-cache":true,"uv-cache-dependency-glob":".github/fixtures/cache/requirements.txt",
+           "node-cache":"pnpm","node-cache-dependency-path":".github/fixtures/cache/pnpm/pnpm-lock.yaml",
+           "install":"uv pip install --system -r .github/fixtures/cache/requirements.txt && pnpm --dir .github/fixtures/cache/pnpm install --frozen-lockfile",
+           "run":"python -c 'import six' && node -e 'require(\"./.github/fixtures/cache/pnpm/node_modules/is-number\")'"}
+        ]
+      containers: >-
+        [{"name":"Smoke","context":".github/fixtures","file":".github/fixtures/Dockerfile"}]
+      build-containers-on-main: false
+
+  # The reusable call does not expose its jobs' results, so read them from this run.
+  # A caller's publish job needs the call to report success when its build job is
+  # skipped; `minimal` skips its build on every event, so this checks that too.
+  container-builds-ran-as-configured:
+    if: ${{ always() }}
+    needs: [minimal, runtimes-and-containers, caches-and-main-skip]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Compare container job results with the event
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
+          ON_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          CALL_RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          import json, os, sys, urllib.request
+
+          request = urllib.request.Request(
+              os.environ["JOBS_URL"],
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+              },
+          )
+          with urllib.request.urlopen(request) as response:
+              jobs = json.load(response)["jobs"]
+
+          def builds(caller):
+              return {job["name"]: job["conclusion"] for job in jobs
+                      if job["name"].startswith(f"{caller} / Build")}
+
+          always = builds("runtimes-and-containers")
+          optional = builds("caches-and-main-skip")
+          print(json.dumps({"always": always, "optional": optional}, indent=2))
+
+          problems = []
+          if json.loads(os.environ["CALL_RESULTS"]) != ["success"] * 3:
+              problems.append(f"every call must report success, also with a skipped build: {os.environ['CALL_RESULTS']}")
+          if list(always.values()) != ["success"]:
+              problems.append("the default must build the container on every event")
+          if os.environ["ON_MAIN"] == "true":
+              if not optional or any(result != "skipped" for result in optional.values()):
+                  problems.append("build-containers-on-main: false must skip the build on a push to main")
+          elif list(optional.values()) != ["success"]:
+              problems.append("build-containers-on-main: false must still build on other events")
+
+          for problem in problems:
+              print(f"::error::{problem}")
+          sys.exit(1 if problems else 0)
