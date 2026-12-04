@@ -92,7 +92,8 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - env:
+      - shell: bash
+        env:
           CHECKS_RESULT: ${{ needs.checks.result }}
         run: test "$CHECKS_RESULT" = success
 
@@ -139,7 +140,8 @@ same way on a laptop). Use locked dependency installs. CI reads the calling app'
 do not pass application secrets or credentials in checks or build arguments.
 
 Dependency caches are opt-in per check. Each one needs its runtime field and an explicit
-lockfile path, relative to the repository root, one per line:
+lockfile path, relative to the repository root, one per line. `*` and `**` are the only
+wildcards:
 
 | Field | Value | Also set |
 | --- | --- | --- |

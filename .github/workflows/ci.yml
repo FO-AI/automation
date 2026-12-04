@@ -92,7 +92,7 @@ jobs:
           if list(always.values()) != ["success"]:
               problems.append("the default must build the container on every event")
           if os.environ["ON_MAIN"] == "true":
-              if any(result != "skipped" for result in optional.values()):
+              if not optional or any(result != "skipped" for result in optional.values()):
                   problems.append("build-containers-on-main: false must skip the build on a push to main")
           elif list(optional.values()) != ["success"]:
               problems.append("build-containers-on-main: false must still build on other events")

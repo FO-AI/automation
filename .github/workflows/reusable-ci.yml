@@ -94,11 +94,14 @@ jobs:
                   errors.append(f"{flag} requires {path_key}: one path per line, no blank lines")
                   continue
               for pattern in patterns:
-                  # Contract: positive globs relative to the repository root.
-                  pure = pathlib.PurePosixPath(pattern)
-                  if (pattern != pattern.strip() or pure.is_absolute()
-                          or ".." in pure.parts or pattern.startswith(("!", "~"))):
-                      errors.append(f"{path_key}: {pattern!r} must be a path relative to the repository root")
+                  # Contract: a path relative to the repository root, with * and ** as
+                  # the only wildcards. Python and the setup actions agree on these;
+                  # they differ on character classes, braces and "." segments.
+                  segments = pattern.split("/")
+                  if (pattern != pattern.strip() or pattern.startswith("/")
+                          or any(segment in ("", ".", "..") for segment in segments)
+                          or any(char in pattern for char in "[]{}?!~\\")):
+                      errors.append(f"{path_key}: {pattern!r} must be a path relative to the repository root; only * and ** wildcards are allowed")
                       continue
                   files = [pathlib.Path(match).resolve()
                            for match in glob.glob(pattern, recursive=True, include_hidden=True)
